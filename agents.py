@@ -2,13 +2,14 @@
 
 The Painter improves a shared 200x200 canvas with drawing tools. The Critic
 visually evaluates the rendered image and either requests further revisions or
-stops the loop. Both agents receive the live canvas as multimodal PNG input via
-an ADK before_model_callback.
+stops the loop via exit_loop. Both agents receive the live canvas as multimodal
+PNG input via an ADK before_model_callback.
 """
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Literal
 
 from google.adk.agents import LlmAgent
@@ -30,6 +31,7 @@ from canvas import draw_polygon
 from canvas import draw_rectangle
 from canvas import get_canvas_png_bytes
 from canvas import initialize_canvas
+from canvas import save_canvas
 from config import create_model
 
 DRAWING_SUBJECT = (
@@ -40,7 +42,10 @@ DRAWING_SUBJECT = (
 )
 
 CRITIC_FEEDBACK_KEY = "critic_feedback"
-MAX_DRAWING_ITERATIONS = 5
+ROUND_NUMBER_KEY = "round_number"
+OUTPUT_DIR_KEY = "output_dir"
+LAST_SNAPSHOT_KEY = "last_snapshot_path"
+MAX_DRAWING_ITERATIONS = 30
 
 PAINTER_TOOLS = [
     draw_rectangle,
@@ -134,11 +139,48 @@ def attach_canvas_image_before_model(
     return None
 
 
+def increment_round_before_painter(
+    callback_context: CallbackContext,
+) -> types.Content | None:
+    """Increment the drawing round once per Painter turn (not per model/tool call)."""
+    current = callback_context.state.get(ROUND_NUMBER_KEY, 0)
+    try:
+        current_int = int(current)
+    except (TypeError, ValueError):
+        current_int = 0
+    callback_context.state[ROUND_NUMBER_KEY] = current_int + 1
+    return None
+
+
+def save_round_snapshot_after_painter(
+    callback_context: CallbackContext,
+) -> types.Content | None:
+    """Save round_NNN.png after the Painter finishes and before the Critic runs."""
+    round_number = callback_context.state.get(ROUND_NUMBER_KEY, 0)
+    try:
+        round_int = int(round_number)
+    except (TypeError, ValueError):
+        round_int = 0
+
+    output_dir = callback_context.state.get(OUTPUT_DIR_KEY)
+    if not output_dir or round_int < 1:
+        return None
+
+    snapshot_path = Path(str(output_dir)) / f"round_{round_int:03d}.png"
+    result = save_canvas(str(snapshot_path))
+    callback_context.state[LAST_SNAPSHOT_KEY] = snapshot_path.as_posix()
+    callback_context.state["last_snapshot_result"] = result
+    return None
+
+
 def painter_instruction(ctx: ReadonlyContext) -> str:
     """Build dynamic Painter instructions from session state."""
     feedback = ctx.state.get(CRITIC_FEEDBACK_KEY)
+    round_number = ctx.state.get(ROUND_NUMBER_KEY, 1)
     shared = f"""
 You are a digital artist working on a persistent 200x200 pixel RGB canvas.
+
+Current round: {round_number}
 
 Coordinate system:
 - Origin (0, 0) is the top-left corner.
@@ -190,16 +232,20 @@ fix the highest-priority problems, and leave a short summary of your updates.
     )
 
 
-def critic_instruction(_ctx: ReadonlyContext) -> str:
+def critic_instruction(ctx: ReadonlyContext) -> str:
     """Build Critic instructions for visual evaluation."""
+    round_number = ctx.state.get(ROUND_NUMBER_KEY, 1)
     return f"""
 You are an art critic evaluating a digital painting on a 200x200 pixel canvas.
+
+Current round: {round_number}
 
 Drawing subject:
 {DRAWING_SUBJECT}
 
 Evaluate the provided canvas IMAGE visually. Do not rely on the Painter's textual
-summary as evidence of what is actually present.
+summary as evidence of what is actually present. The image you receive is the
+canvas produced during the current Painter turn.
 
 Score and critique these aspects:
 - Subject accuracy (sunset sky, sun, layered mountains, reflective lake, pines)
@@ -221,29 +267,10 @@ Feedback guidelines:
 - Choose decision="continue" when meaningful visual improvements remain.
 - Choose decision="stop" only when the artwork is sufficiently complete and further
   changes are unlikely to improve it meaningfully.
-- When you decide to stop, call the exit_loop tool after producing your critique.
+- When you decide to stop, you MUST call the exit_loop tool. That tool is the only
+  way to terminate the drawing loop before the maximum round limit.
 - You have no drawing tools and must never attempt to draw.
 """.strip()
-
-
-def escalate_when_critic_stops(
-    callback_context: CallbackContext,
-) -> types.Content | None:
-    """Escalate the LoopAgent when Critic feedback decides to stop.
-
-    This complements the exit_loop tool so a structured stop decision still ends
-    the Evaluator-Optimizer loop even if the model forgets the tool call.
-    """
-    feedback = callback_context.state.get(CRITIC_FEEDBACK_KEY)
-    decision = None
-    if isinstance(feedback, dict):
-        decision = feedback.get("decision")
-    elif isinstance(feedback, BaseModel):
-        decision = getattr(feedback, "decision", None)
-
-    if decision == "stop":
-        callback_context.actions.escalate = True
-    return None
 
 
 def create_painter_agent() -> LlmAgent:
@@ -254,14 +281,16 @@ def create_painter_agent() -> LlmAgent:
         description="Digital painter that draws on the shared 200x200 canvas.",
         instruction=painter_instruction,
         tools=PAINTER_TOOLS,
+        before_agent_callback=increment_round_before_painter,
         before_model_callback=attach_canvas_image_before_model,
+        after_agent_callback=save_round_snapshot_after_painter,
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
     )
 
 
 def create_critic_agent() -> LlmAgent:
-    """Create the Critic LlmAgent with structured feedback and stop control."""
+    """Create the Critic LlmAgent with structured feedback and exit_loop control."""
     return LlmAgent(
         name="critic",
         model=create_model(),
@@ -271,7 +300,6 @@ def create_critic_agent() -> LlmAgent:
         output_key=CRITIC_FEEDBACK_KEY,
         output_schema=CriticFeedback,
         before_model_callback=attach_canvas_image_before_model,
-        after_agent_callback=escalate_when_critic_stops,
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
     )
@@ -283,18 +311,34 @@ def create_drawing_loop_agent(
     max_iterations: int = MAX_DRAWING_ITERATIONS,
 ) -> LoopAgent:
     """Create the Evaluator-Optimizer loop: Painter then Critic."""
+    if max_iterations < 1:
+        raise ValueError("max_iterations must be at least 1.")
+    if max_iterations > MAX_DRAWING_ITERATIONS:
+        raise ValueError(
+            f"max_iterations must not exceed {MAX_DRAWING_ITERATIONS}."
+        )
+
     return LoopAgent(
         name="drawing_evaluator_optimizer",
         description=(
             "Evaluator-Optimizer loop where the Painter draws and the Critic "
-            "reviews until the artwork is good enough or the iteration limit hits."
+            "reviews until exit_loop is called or the iteration limit is reached."
         ),
         sub_agents=[painter, critic],
         max_iterations=max_iterations,
     )
 
 
-# Module-level agents for ADK runners and imports.
-painter_agent = create_painter_agent()
-critic_agent = create_critic_agent()
-root_agent = create_drawing_loop_agent(painter_agent, critic_agent)
+def build_root_agent(max_iterations: int = MAX_DRAWING_ITERATIONS) -> LoopAgent:
+    """Build a fresh Painter/Critic LoopAgent tree for one application run."""
+    painter = create_painter_agent()
+    critic = create_critic_agent()
+    return create_drawing_loop_agent(
+        painter, critic, max_iterations=max_iterations
+    )
+
+
+# Default module-level agent tree for ADK tooling (max 30 rounds).
+root_agent = build_root_agent()
+painter_agent = root_agent.sub_agents[0]
+critic_agent = root_agent.sub_agents[1]
