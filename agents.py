@@ -8,7 +8,10 @@ PNG input via an ADK before_model_callback.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -33,6 +36,43 @@ from canvas import get_canvas_png_bytes
 from canvas import initialize_canvas
 from canvas import save_canvas
 from config import create_model
+
+logger = logging.getLogger(__name__)
+
+# Optional sink used by main.py to mirror safe multimodal diagnostics into the
+# conversation log. Never receives raw image bytes or API keys.
+_diagnostics_sink: Callable[[str], None] | None = None
+
+
+def set_diagnostics_sink(sink: Callable[[str], None] | None) -> None:
+    """Register or clear the diagnostics sink used during a run."""
+    global _diagnostics_sink
+    _diagnostics_sink = sink
+
+
+def _emit_diagnostics(message: str) -> None:
+    """Send a safe diagnostic line to the sink and logger."""
+    if _diagnostics_sink is not None:
+        _diagnostics_sink(message)
+    logger.info(message)
+
+
+def _count_inline_images(llm_request: LlmRequest) -> int:
+    """Count image/png (and other image/*) inline_data parts in a request."""
+    count = 0
+    for content in llm_request.contents or []:
+        for part in content.parts or []:
+            blob = part.inline_data
+            if blob is None or not blob.mime_type:
+                continue
+            if str(blob.mime_type).lower().startswith("image/"):
+                count += 1
+    return count
+
+
+def _safe_image_fingerprint(png_bytes: bytes) -> str:
+    """Return a short hash for comparing canvas revisions without logging bytes."""
+    return hashlib.sha256(png_bytes).hexdigest()[:12]
 
 DRAWING_SUBJECT = (
     "Create a stylized mountain landscape at sunset. Include a warm sunset sky, "
@@ -118,9 +158,16 @@ def attach_canvas_image_before_model(
     the Painter always sees the updated pixels. LiteLLM converts the inline
     image/png Blob into multimodal image_url content.
     """
-    del callback_context  # Required by the ADK callback signature.
     initialize_canvas()
+    png_bytes = get_canvas_png_bytes()
+    mime_type = "image/png"
+    byte_size = len(png_bytes)
+    fingerprint = _safe_image_fingerprint(png_bytes)
+    images_before = _count_inline_images(llm_request)
 
+    image_part = types.Part(
+        inline_data=types.Blob(data=png_bytes, mime_type=mime_type)
+    )
     image_content = types.Content(
         role="user",
         parts=[
@@ -130,12 +177,28 @@ def attach_canvas_image_before_model(
                     "Base your next actions on these actual pixels."
                 )
             ),
-            _build_canvas_image_part(),
+            image_part,
         ],
     )
     # Insert at the current-turn boundary so the image arrives after any
     # function responses when the model continues a tool-calling turn.
     llm_request._insert_transient_user_content([image_content])
+
+    images_after = _count_inline_images(llm_request)
+    attached_now = images_after - images_before
+    agent_name = callback_context.agent_name
+    round_number = callback_context.state.get(ROUND_NUMBER_KEY, "?")
+    callback_context.state["last_attached_image_fingerprint"] = fingerprint
+    callback_context.state["last_attached_image_bytes"] = byte_size
+    callback_context.state["last_attached_image_mime"] = mime_type
+    _emit_diagnostics(
+        "[multimodal] "
+        f"agent={agent_name} round={round_number} "
+        f"mime={mime_type} bytes={byte_size} "
+        f"fingerprint={fingerprint} "
+        f"images_before={images_before} attached_now={attached_now} "
+        f"images_after={images_after}"
+    )
     return None
 
 
@@ -226,8 +289,18 @@ This is a revision round.
 The Critic's latest feedback is:
 {formatted}
 
-Improve the existing artwork according to that feedback. Keep what already works,
-fix the highest-priority problems, and leave a short summary of your updates.
+Revision rules (critical):
+- The canvas already contains a composition. Improve it surgically.
+- Do NOT redraw the whole sky, lake, sun, or mountain range unless the Critic
+  explicitly says that region must be replaced.
+- Do NOT cover successful layered mountains with one large filled polygon.
+- Prefer small local edits: add thin distant peaks behind existing mountains,
+  add detail to trees, add a small reflection highlight, or tweak a limited area.
+- If you must change a region, redraw only that region and keep neighboring
+  successful pixels intact.
+- Treat Critic strengths as things to protect, not things to redo.
+
+Apply the highest-priority improvements only, then summarize what you changed.
 """
     )
 

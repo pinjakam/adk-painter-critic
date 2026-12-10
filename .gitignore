@@ -67,3 +67,6 @@ outputs/*
 !outputs/.gitkeep
 *.log
 logs/
+
+
+.cursor/

@@ -23,8 +23,10 @@ from agents import MAX_DRAWING_ITERATIONS
 from agents import OUTPUT_DIR_KEY
 from agents import ROUND_NUMBER_KEY
 from agents import build_root_agent
+from agents import set_diagnostics_sink
 from canvas import reset_canvas
 from canvas import save_canvas
+from config import API_KEY_ENV
 
 APP_NAME = "adk_painter_critic"
 USER_ID = "local_user"
@@ -47,13 +49,28 @@ class ConversationLogger:
         self._write(line)
 
     def info(self, message: str, *, also_print: bool = True) -> None:
-        self._write(message)
+        safe = self._redact_secrets(message)
+        self._write(safe)
         if also_print:
-            print(message, flush=True)
+            print(safe, flush=True)
 
     def _write(self, message: str) -> None:
         self._handle.write(message.rstrip() + "\n")
         self._handle.flush()
+
+    @staticmethod
+    def _redact_secrets(message: str) -> str:
+        """Best-effort redaction so API keys never land in logs."""
+        import os
+        import re
+
+        redacted = message
+        env_key = os.getenv(API_KEY_ENV)
+        if env_key:
+            redacted = redacted.replace(env_key, "[REDACTED_API_KEY]")
+        # Catch accidental cm_api_... style tokens without depending on env.
+        redacted = re.sub(r"cm_api_[A-Za-z0-9]+", "[REDACTED_API_KEY]", redacted)
+        return redacted
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -212,6 +229,7 @@ async def run_drawing_session(max_rounds: int) -> Path:
 
         reset_canvas()
         logger.info("Canvas reset to blank 200x200 RGB.")
+        set_diagnostics_sink(logger.info)
 
         root_agent = build_root_agent(max_iterations=max_rounds)
         session_service = InMemorySessionService()
@@ -353,6 +371,7 @@ async def run_drawing_session(max_rounds: int) -> Path:
         logger.info(termination_reason)
         raise
     finally:
+        set_diagnostics_sink(None)
         logger.section("End of log")
         logger.info(f"Termination reason: {termination_reason}")
         logger.close()
