@@ -8,8 +8,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google.adk.models.lite_llm import LiteLlm
 
-# Load variables from a local .env file when present.
-load_dotenv(Path(__file__).resolve().parent / ".env")
+# Load variables from a local .env file when present (project dir, then parent).
+_PROJECT_DIR = Path(__file__).resolve().parent
+load_dotenv(_PROJECT_DIR / ".env")
+load_dotenv(_PROJECT_DIR.parent / ".env", override=False)
 
 MODEL_NAME = "openai/jwwqblcgkizlhxjjbkcp"
 API_BASE = "https://api.lehmus-ai.oulu.fi/v1"
