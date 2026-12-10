@@ -1,0 +1,4 @@
+google-adk==2.14.1
+litellm==1.109.1
+Pillow==13.0.0
+python-dotenv==1.2.4
