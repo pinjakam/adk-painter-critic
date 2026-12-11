@@ -197,7 +197,7 @@ Each run creates `outputs/run_YYYYMMDD_HHMMSS/`:
 
 Graded submission artifacts from the successful Critic-stopped run are kept at:
 
-`final_image`
+`outputs/final_image/`
 
 ## Representative images (successful run)
 
@@ -213,7 +213,7 @@ Round 3 — tiered pine detail + lake ripple lines; Critic stopped (score 9):
 
 ![Round 3](outputs/final_image/round_003.png)
 
-## Observations from the successful run (`run_20261211_164805`)
+## Observations from the successful run (`outputs/final_image`)
 
 Based only on that run’s log and images (3 rounds; Critic stopped).
 
@@ -267,5 +267,5 @@ requirements.txt
 .env.example
 README.md
 outputs/
-  run_20261211_164805/   # graded successful run (images + log)
+  final_image/           # graded successful run (images + log)
 ```
