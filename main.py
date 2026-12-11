@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from google.adk.agents.run_config import RunConfig
 from google.adk.events.event import Event
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -21,6 +22,7 @@ from agents import DRAWING_SUBJECT
 from agents import LAST_SNAPSHOT_KEY
 from agents import MAX_DRAWING_ITERATIONS
 from agents import OUTPUT_DIR_KEY
+from agents import PAINTER_MAX_TOOLS_PER_TURN
 from agents import ROUND_NUMBER_KEY
 from agents import build_root_agent
 from agents import set_diagnostics_sink
@@ -271,11 +273,21 @@ async def run_drawing_session(max_rounds: int) -> Path:
 
         logged_snapshots: set[int] = set()
 
+        # Safety bound for the whole run: a few LLM calls per round
+        # (Painter tool loop + wrap-up + Critic), not unbounded.
+        max_llm_calls = max(12, max_rounds * (PAINTER_MAX_TOOLS_PER_TURN // 2 + 3))
+        run_config = RunConfig(max_llm_calls=max_llm_calls)
+        logger.info(
+            f"RunConfig max_llm_calls={max_llm_calls} "
+            f"(painter tools/turn <= {PAINTER_MAX_TOOLS_PER_TURN})"
+        )
+
         # Single ADK runner invocation: LoopAgent owns Painter->Critic rounds.
         async for event in runner.run_async(
             user_id=USER_ID,
             session_id=session.id,
             new_message=user_message,
+            run_config=run_config,
         ):
             live_session = await session_service.get_session(
                 app_name=APP_NAME,

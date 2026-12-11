@@ -13,6 +13,7 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from typing import Literal
 
 from google.adk.agents import LlmAgent
@@ -22,6 +23,8 @@ from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import exit_loop
+from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 from pydantic import BaseModel
 from pydantic import Field
@@ -85,7 +88,10 @@ CRITIC_FEEDBACK_KEY = "critic_feedback"
 ROUND_NUMBER_KEY = "round_number"
 OUTPUT_DIR_KEY = "output_dir"
 LAST_SNAPSHOT_KEY = "last_snapshot_path"
+PAINTER_TOOL_COUNT_KEY = "painter_tools_this_turn"
 MAX_DRAWING_ITERATIONS = 30
+# Hard cap so the Painter cannot loop on micro-edits for an entire round.
+PAINTER_MAX_TOOLS_PER_TURN = 8
 
 PAINTER_TOOLS = [
     draw_rectangle,
@@ -202,6 +208,46 @@ def attach_canvas_image_before_model(
     return None
 
 
+def _painter_tool_count(callback_context: CallbackContext) -> int:
+    """Return the number of drawing tools already used in this Painter turn."""
+    current = callback_context.state.get(PAINTER_TOOL_COUNT_KEY, 0)
+    try:
+        return int(current)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _disable_tools_for_wrap_up(llm_request: LlmRequest) -> None:
+    """Remove tool declarations so the next model call must be text-only."""
+    llm_request.tools_dict.clear()
+    if llm_request.config is not None:
+        llm_request.config.tools = None
+    llm_request.append_instructions(
+        [
+            "Your drawing tool budget for this Painter turn is exhausted. "
+            "Do NOT call any tools. Reply with only a concise summary of the "
+            "drawing changes you already made on the canvas."
+        ]
+    )
+
+
+def painter_before_model_callback(
+    callback_context: CallbackContext,
+    llm_request: LlmRequest,
+) -> LlmResponse | None:
+    """Attach canvas image and force a text wrap-up once the tool budget is used."""
+    attach_canvas_image_before_model(callback_context, llm_request)
+
+    used = _painter_tool_count(callback_context)
+    if used >= PAINTER_MAX_TOOLS_PER_TURN:
+        _disable_tools_for_wrap_up(llm_request)
+        _emit_diagnostics(
+            "[painter-budget] tools disabled for wrap-up summary "
+            f"(count={used}/{PAINTER_MAX_TOOLS_PER_TURN})"
+        )
+    return None
+
+
 def increment_round_before_painter(
     callback_context: CallbackContext,
 ) -> types.Content | None:
@@ -212,6 +258,46 @@ def increment_round_before_painter(
     except (TypeError, ValueError):
         current_int = 0
     callback_context.state[ROUND_NUMBER_KEY] = current_int + 1
+    # Reset the per-turn tool budget at the start of each Painter turn.
+    callback_context.state[PAINTER_TOOL_COUNT_KEY] = 0
+    return None
+
+
+def limit_painter_tools_per_turn(
+    tool: BaseTool,
+    args: dict[str, Any],
+    tool_context: ToolContext,
+) -> dict[str, Any] | None:
+    """Block further drawing tools after the per-turn budget is exhausted."""
+    del args  # Required by the ADK callback signature.
+    current = tool_context.state.get(PAINTER_TOOL_COUNT_KEY, 0)
+    try:
+        count = int(current)
+    except (TypeError, ValueError):
+        count = 0
+
+    if count >= PAINTER_MAX_TOOLS_PER_TURN:
+        _emit_diagnostics(
+            "[painter-budget] "
+            f"blocked tool={tool.name} count={count} "
+            f"limit={PAINTER_MAX_TOOLS_PER_TURN}"
+        )
+        return {
+            "success": False,
+            "tool": tool.name,
+            "error": (
+                f"Tool budget exhausted for this Painter turn "
+                f"({PAINTER_MAX_TOOLS_PER_TURN} calls). "
+                "Do not call more drawing tools. Write your concise summary now."
+            ),
+        }
+
+    tool_context.state[PAINTER_TOOL_COUNT_KEY] = count + 1
+    _emit_diagnostics(
+        "[painter-budget] "
+        f"allow tool={tool.name} count={count + 1}/"
+        f"{PAINTER_MAX_TOOLS_PER_TURN}"
+    )
     return None
 
 
@@ -259,7 +345,10 @@ draw_gradient, and draw_brush_stroke.
 
 Rules:
 - Inspect the provided canvas image before drawing.
-- Make meaningful progress with multiple tool calls in this turn when useful.
+- Use at most {PAINTER_MAX_TOOLS_PER_TURN} drawing tool calls in this turn, then
+  stop and write your summary. Do not keep refining endlessly.
+- Prefer a few large shapes (gradients, filled polygons/ellipses) over many tiny
+  brush strokes or single-pixel edits.
 - Preserve successful elements already on the canvas.
 - Avoid unnecessarily redrawing or wiping the entire canvas.
 - Prefer targeted additions and refinements over starting over.
@@ -271,12 +360,13 @@ Rules:
     if not feedback:
         return (
             shared
-            + """
+            + f"""
 
 This is the first painting round.
-Establish the main composition and major visual elements first: sky/background,
-sun, layered mountains, lake, and foreground pine trees. Block in large shapes
-and a harmonious sunset palette before fine details.
+Establish the main composition quickly with large shapes only: sky gradient,
+sun, 1-2 mountain silhouette layers, lake gradient, and a couple of pine trees.
+Use no more than {PAINTER_MAX_TOOLS_PER_TURN} tool calls total, then stop and
+summarize. Save fine detail for later rounds.
 """
         )
 
@@ -340,10 +430,60 @@ Feedback guidelines:
 - Choose decision="continue" when meaningful visual improvements remain.
 - Choose decision="stop" only when the artwork is sufficiently complete and further
   changes are unlikely to improve it meaningfully.
-- When you decide to stop, you MUST call the exit_loop tool. That tool is the only
-  way to terminate the drawing loop before the maximum round limit.
+- If decision="stop", you MUST also call the exit_loop tool in the same turn.
+  Do not only write decision="stop" in JSON — call exit_loop so the LoopAgent ends.
+- Prefer stopping once the subject is clearly present and coherent, instead of
+  endlessly requesting tiny polish.
 - You have no drawing tools and must never attempt to draw.
 """.strip()
+
+
+def _critic_decision_from_state(callback_context: CallbackContext) -> str | None:
+    """Read the Critic's structured decision from session state, if present."""
+    feedback = callback_context.state.get(CRITIC_FEEDBACK_KEY)
+    if isinstance(feedback, dict):
+        decision = feedback.get("decision")
+        return str(decision) if decision is not None else None
+    if isinstance(feedback, BaseModel):
+        decision = getattr(feedback, "decision", None)
+        return str(decision) if decision is not None else None
+    return None
+
+
+def escalate_when_critic_stops(
+    callback_context: CallbackContext,
+) -> types.Content | None:
+    """End the LoopAgent when Critic feedback decides to stop.
+
+    Prefer exit_loop from the model. This callback is a safety net so a structured
+    decision="stop" still terminates the loop if the tool call was omitted.
+
+    Important (ADK 2.14.1): after_agent_callback only yields an Event when it
+    returns content or writes a state/artifact delta. Setting escalate alone is
+    discarded, so LoopAgent never sees it. Returning a short Content ensures the
+    escalate flag is attached to a real event.
+    """
+    decision = _critic_decision_from_state(callback_context)
+    if decision != "stop":
+        return None
+
+    callback_context.actions.escalate = True
+    # Also record a state marker so the stop is visible even if content is ignored.
+    callback_context.state["critic_requested_stop"] = True
+    _emit_diagnostics(
+        "[critic-stop] escalate=True because critic_feedback.decision=stop"
+    )
+    return types.Content(
+        role="model",
+        parts=[
+            types.Part.from_text(
+                text=(
+                    "Critic decided the artwork is complete "
+                    "(decision=stop). Ending the drawing loop."
+                )
+            )
+        ],
+    )
 
 
 def create_painter_agent() -> LlmAgent:
@@ -355,7 +495,8 @@ def create_painter_agent() -> LlmAgent:
         instruction=painter_instruction,
         tools=PAINTER_TOOLS,
         before_agent_callback=increment_round_before_painter,
-        before_model_callback=attach_canvas_image_before_model,
+        before_model_callback=painter_before_model_callback,
+        before_tool_callback=limit_painter_tools_per_turn,
         after_agent_callback=save_round_snapshot_after_painter,
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
@@ -373,6 +514,7 @@ def create_critic_agent() -> LlmAgent:
         output_key=CRITIC_FEEDBACK_KEY,
         output_schema=CriticFeedback,
         before_model_callback=attach_canvas_image_before_model,
+        after_agent_callback=escalate_when_critic_stops,
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
     )
