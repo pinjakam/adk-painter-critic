@@ -62,11 +62,14 @@ coverage.xml
 Thumbs.db
 Desktop.ini
 
-# Local outputs and logs (keep the outputs/ folder itself)
+# Local outputs and logs (keep the folder + the graded submission run)
 outputs/*
 !outputs/.gitkeep
+!outputs/run_20261211_164805/
+!outputs/run_20261211_164805/**
+
 *.log
 logs/
 
-
+# Local assignment notes / Cursor config (not part of submission)
 .cursor/

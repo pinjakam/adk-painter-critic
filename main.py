@@ -147,7 +147,7 @@ def log_event(
     *,
     current_round: int | None,
 ) -> bool:
-    """Log one ADK event. Returns True if the Critic called exit_loop."""
+    """Log one ADK event. Returns True if the Critic stopped the loop."""
     exited = False
     round_label = f"round {current_round}" if current_round else "round ?"
     author = event.author or "unknown"
@@ -258,8 +258,9 @@ async def run_drawing_session(max_rounds: int) -> Path:
                         "Start the Evaluator-Optimizer drawing process for this "
                         f"subject:\n{DRAWING_SUBJECT}\n\n"
                         "Painter draws first; Critic reviews after each Painter "
-                        "turn. Continue until the Critic calls exit_loop or the "
-                        f"maximum of {max_rounds} rounds is reached."
+                        "turn. Continue until the Critic stops (exit_loop / "
+                        f"decision=stop) or the maximum of {max_rounds} rounds "
+                        "is reached."
                     )
                 )
             ],
@@ -307,7 +308,8 @@ async def run_drawing_session(max_rounds: int) -> Path:
             if log_event(event, logger, current_round=observed_round or None):
                 critic_exited = True
                 termination_reason = (
-                    f"Critic called exit_loop after round {observed_round}."
+                    f"Critic stopped the loop after round {observed_round} "
+                    "(exit_loop and/or escalate on decision=stop)."
                 )
 
             painter_finished = bool(
@@ -345,7 +347,8 @@ async def run_drawing_session(max_rounds: int) -> Path:
 
         if critic_exited:
             termination_reason = (
-                f"Critic called exit_loop after round {final_round}."
+                f"Critic stopped the loop after round {final_round} "
+                "(exit_loop and/or escalate on decision=stop)."
             )
         elif final_round >= max_rounds:
             termination_reason = (
@@ -354,7 +357,7 @@ async def run_drawing_session(max_rounds: int) -> Path:
         else:
             termination_reason = (
                 f"Loop ended after round {final_round} "
-                f"(max_rounds={max_rounds}, exit_loop={critic_exited})."
+                f"(max_rounds={max_rounds}, critic_stopped={critic_exited})."
             )
 
         final_image = run_dir / "final_canvas.png"
