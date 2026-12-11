@@ -203,15 +203,15 @@ Graded submission artifacts from the successful Critic-stopped run are kept at:
 
 Round 1 — sky + sun only; lake/mountains mostly missing after out-of-bounds tool args:
 
-![Round 1](outputs/run_20261211_164805/round_001.png)
+![Round 1](outputs/final_image/round_001.png)
 
 Round 2 — lake, layered mountains, and pines added after Critic feedback:
 
-![Round 2](outputs/run_20261211_164805/round_002.png)
+![Round 2](outputs/final_image/round_002.png)
 
 Round 3 — tiered pine detail + lake ripple lines; Critic stopped (score 9):
 
-![Round 3](outputs/run_20261211_164805/round_003.png)
+![Round 3](outputs/final_image/round_003.png)
 
 ## Observations from the successful run (`run_20261211_164805`)
 
